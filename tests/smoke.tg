@@ -1,0 +1,58 @@
+from android_lpd import parse_metadata
+
+def put16(out: list[int], value: int) -> None:
+    out.append(value & 255)
+    out.append((value >> 8) & 255)
+
+def put32(out: list[int], value: int) -> None:
+    out.append(value & 255)
+    out.append((value >> 8) & 255)
+    out.append((value >> 16) & 255)
+    out.append((value >> 24) & 255)
+
+def put64(out: list[int], value: int) -> None:
+    put32(out, value)
+    put32(out, value >> 32)
+
+data: list[int] = []
+put32(data, 0x414C5030)
+put16(data, 10)
+put16(data, 0)
+put32(data, 128)
+for _ in range(32): data.append(0)
+put32(data, 76)
+for _ in range(32): data.append(0)
+put32(data, 0)
+put32(data, 1)
+put32(data, 52)
+put32(data, 52)
+put32(data, 1)
+put32(data, 24)
+put32(data, 0)
+put32(data, 0)
+put32(data, 0)
+put32(data, 0)
+put32(data, 0)
+put32(data, 0)
+for _ in range(36): data.append(0)
+name = "system"
+for i in range(len(name)): data[128 + i] = ord(name[i])
+put32(data, 0)
+put32(data, 0)
+put32(data, 1)
+put32(data, 0)
+put64(data, 1644328)
+put32(data, 0)
+put64(data, 2048)
+put32(data, 0)
+report = parse_metadata(data)
+if report.major_version != 10 or len(report.partitions) != 1:
+    raise ValueError("LP metadata happy path failed")
+if report.partitions[0].name != "system" or report.partitions[0].extents[0].num_sectors != 1644328:
+    raise ValueError("LP partition extent failed")
+try:
+    parse_metadata(data[0:127])
+    raise ValueError("truncated metadata was accepted")
+except ValueError:
+    pass
+print("tigr_android_lpd_smoke: PASS")

@@ -1,0 +1,170 @@
+"""Read the Android liblp metadata header and tables from a bounded byte list."""
+
+LP_HEADER_MAGIC: int = 0x414C5030
+LP_MAJOR_VERSION: int = 10
+LP_ATTR_DISABLED: int = 8
+LP_TARGET_LINEAR: int = 0
+LP_TARGET_ZERO: int = 1
+
+
+class LogicalExtent:
+    num_sectors: int
+    target_type: int
+    target_data: int
+    target_source: int
+
+    def __init__(self, num_sectors: int, target_type: int,
+                 target_data: int, target_source: int) -> None:
+        self.num_sectors = num_sectors
+        self.target_type = target_type
+        self.target_data = target_data
+        self.target_source = target_source
+
+
+class LogicalPartition:
+    name: str
+    attributes: int
+    first_extent_index: int
+    num_extents: int
+    group_index: int
+    extents: list[LogicalExtent]
+
+    def __init__(self, name: str, attributes: int, first_extent_index: int,
+                 num_extents: int, group_index: int,
+                 extents: list[LogicalExtent]) -> None:
+        self.name = name
+        self.attributes = attributes
+        self.first_extent_index = first_extent_index
+        self.num_extents = num_extents
+        self.group_index = group_index
+        self.extents = extents
+
+
+class MetadataReport:
+    major_version: int
+    minor_version: int
+    partitions: list[LogicalPartition]
+    extents: list[LogicalExtent]
+
+    def __init__(self, major_version: int, minor_version: int,
+                 partitions: list[LogicalPartition],
+                 extents: list[LogicalExtent]) -> None:
+        self.major_version = major_version
+        self.minor_version = minor_version
+        self.partitions = partitions
+        self.extents = extents
+
+
+def _u16(data: list[int], pos: int) -> int:
+    return data[pos] | (data[pos + 1] << 8)
+
+
+def _u32(data: list[int], pos: int) -> int:
+    return data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)
+
+
+def _u64(data: list[int], pos: int) -> int:
+    value: int = 0
+    shift: int = 0
+    while shift < 64:
+        value = value | (data[pos + shift // 8] << shift)
+        shift = shift + 8
+    return value
+
+
+def _table_end(header_size: int, offset: int, count: int,
+               entry_size: int, total: int) -> int:
+    if offset < 0 or count < 0 or entry_size < 0:
+        raise ValueError("negative logical-partition table field")
+    if count > 0 and entry_size > 2147483647 // count:
+        raise ValueError("logical-partition table overflows")
+    end: int = header_size + offset + count * entry_size
+    if end < header_size + offset or end > total:
+        raise ValueError("logical-partition table is truncated")
+    return end
+
+
+def _name(data: list[int], pos: int, width: int) -> str:
+    end: int = pos
+    limit: int = pos + width
+    while end < limit and data[end] != 0:
+        end = end + 1
+    out: str = ""
+    index: int = pos
+    while index < end:
+        value: int = data[index]
+        if value < 32 or value > 126:
+            raise ValueError("logical-partition name is not ASCII")
+        out = out + chr(value)
+        index = index + 1
+    if len(out) == 0:
+        raise ValueError("logical-partition name is empty")
+    return out
+
+
+def parse_metadata(data: list[int]) -> MetadataReport:
+    """Parse one liblp metadata copy without allocating by image size.
+
+    ``data`` should contain exactly the bounded metadata copy, not the whole
+    super image. The parser rejects malformed counts, offsets, names, disabled
+    partitions and unsupported extent targets.
+    """
+    if len(data) < 128:
+        raise ValueError("logical-partition metadata header is truncated")
+    if _u32(data, 0) != LP_HEADER_MAGIC:
+        raise ValueError("logical-partition metadata magic is invalid")
+    major: int = _u16(data, 4)
+    minor: int = _u16(data, 6)
+    if major != LP_MAJOR_VERSION:
+        raise ValueError("logical-partition metadata major version is unsupported")
+    header_size: int = _u32(data, 8)
+    if header_size < 128 or header_size > len(data):
+        raise ValueError("logical-partition metadata header size is invalid")
+    tables_size: int = _u32(data, 44)
+    if header_size + tables_size > len(data):
+        raise ValueError("logical-partition metadata tables are truncated")
+    p_offset: int = _u32(data, 80)
+    p_count: int = _u32(data, 84)
+    p_size: int = _u32(data, 88)
+    e_offset: int = _u32(data, 92)
+    e_count: int = _u32(data, 96)
+    e_size: int = _u32(data, 100)
+    if p_size < 52 or e_size < 24:
+        raise ValueError("logical-partition table entry size is invalid")
+    _table_end(header_size, p_offset, p_count, p_size, header_size + tables_size)
+    _table_end(header_size, e_offset, e_count, e_size, header_size + tables_size)
+    extents: list[LogicalExtent] = []
+    index: int = 0
+    while index < e_count:
+        pos: int = header_size + e_offset + index * e_size
+        sectors: int = _u64(data, pos)
+        target_type: int = _u32(data, pos + 8)
+        target_data: int = _u64(data, pos + 12)
+        source: int = _u32(data, pos + 20)
+        if sectors <= 0:
+            raise ValueError("logical-partition extent is empty")
+        if target_type != LP_TARGET_LINEAR and target_type != LP_TARGET_ZERO:
+            raise ValueError("logical-partition extent target is unsupported")
+        extents.append(LogicalExtent(sectors, target_type, target_data, source))
+        index = index + 1
+    partitions: list[LogicalPartition] = []
+    index = 0
+    while index < p_count:
+        pos = header_size + p_offset + index * p_size
+        name: str = _name(data, pos, 36)
+        attributes: int = _u32(data, pos + 36)
+        first: int = _u32(data, pos + 40)
+        count: int = _u32(data, pos + 44)
+        group: int = _u32(data, pos + 48)
+        if (attributes & LP_ATTR_DISABLED) != 0:
+            raise ValueError("disabled logical partition is not launchable: " + name)
+        if count <= 0 or first + count > len(extents):
+            raise ValueError("logical-partition extent range is invalid: " + name)
+        selected: list[LogicalExtent] = []
+        extent_index: int = first
+        while extent_index < first + count:
+            selected.append(extents[extent_index])
+            extent_index = extent_index + 1
+        partitions.append(LogicalPartition(name, attributes, first, count, group, selected))
+        index = index + 1
+    return MetadataReport(major, minor, partitions, extents)

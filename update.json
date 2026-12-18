@@ -1,0 +1,12 @@
+{
+  "name": "tigr_android_lpd",
+  "description": "Bounded Android dynamic-partition metadata reader for super images.",
+  "summary": "Read Android super-image logical partition metadata with bounded byte-range validation.",
+  "domain": "android-device",
+  "use_when": "Inspect Android super images and map logical partition extents before launching a guest.",
+  "keywords": ["android", "dynamic partitions", "super image", "liblp", "logical partitions", "extents"],
+  "latest": "v0.1.0",
+  "versions": {},
+  "imports": ["android_lpd", "tigr_android_lpd"],
+  "verified_targets": ["windows-x64"]
+}
