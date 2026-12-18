@@ -1,0 +1,4 @@
+"""Compatibility import exposing the public Android LP parser under the repo name."""
+
+from android_lpd import LogicalExtent, LogicalPartition, MetadataReport
+from android_lpd import parse_metadata, LP_HEADER_MAGIC, LP_MAJOR_VERSION
