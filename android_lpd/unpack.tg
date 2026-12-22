@@ -1,0 +1,59 @@
+"""lpunpack in memory: cut logical partitions out of a raw super image."""
+
+from android_lpd.parser import LogicalExtent
+from android_lpd.lp import LpMetadata, LpPartition, lp_load_metadata, lp_partition_sectors
+from android_lpd.lp import LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, LP_TARGET_TYPE_ZERO
+
+
+class LpExtracted:
+    name: str
+    data: list[int]
+
+    def __init__(self, name: str, data: list[int]) -> None:
+        self.name = name
+        self.data = data
+
+
+def lp_check_extent(e: LogicalExtent, device_size: int, what: str) -> None:
+    """Raise ValueError unless the extent can be read from a device of
+    `device_size` bytes (only block device 0, the super image itself)."""
+    if e.target_type == LP_TARGET_TYPE_LINEAR:
+        if e.target_source != 0:
+            raise ValueError("lpunpack: " + what + " lives on another block device")
+        if e.target_data < 0 or e.num_sectors < 0:
+            raise ValueError("lpunpack: " + what + " has a negative extent")
+        if e.target_data > device_size // LP_SECTOR_SIZE or e.num_sectors > device_size // LP_SECTOR_SIZE - e.target_data:
+            raise ValueError("lpunpack: " + what + " extent is outside the image")
+    elif e.target_type != LP_TARGET_TYPE_ZERO:
+        raise ValueError("lpunpack: " + what + " has an unknown extent type")
+
+
+def lp_extract_partition(image: list[int], m: LpMetadata, p: LpPartition) -> list[int]:
+    """Bytes of partition `p`: LINEAR extents are read from the image at
+    target_data*512, ZERO extents are zeros."""
+    out: list[int] = []
+    i: int = p.first_extent_index
+    while i < p.first_extent_index + p.num_extents:
+        e: LogicalExtent = m.extents[i]
+        lp_check_extent(e, len(image), p.name)
+        n: int = e.num_sectors * LP_SECTOR_SIZE
+        if e.target_type == LP_TARGET_TYPE_LINEAR:
+            start: int = e.target_data * LP_SECTOR_SIZE
+            out = out + image[start:start + n]
+        else:
+            k: int = 0
+            while k < n:
+                out.append(0)
+                k += 1
+        i += 1
+    return out
+
+
+def lp_unpack(image: list[int], slot: int = 0) -> list[LpExtracted]:
+    """All non-empty partitions of metadata slot `slot` of a raw super image."""
+    m: LpMetadata = lp_load_metadata(image, slot)
+    out: list[LpExtracted] = []
+    for p in m.partitions:
+        if lp_partition_sectors(m, p) > 0:
+            out.append(LpExtracted(p.name, lp_extract_partition(image, m, p)))
+    return out

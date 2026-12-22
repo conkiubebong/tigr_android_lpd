@@ -1,0 +1,505 @@
+from android_lpd import sha256, sha256_hex, Sha256, parse_metadata
+from android_lpd import LpGeometry, LpPartition, LpGroup, LpBlockDevice, LpMetadata, LogicalExtent
+from android_lpd import lp_parse_geometry, lp_build_geometry, lp_geometry_block
+from android_lpd import lp_parse_metadata, lp_build_metadata, lp_load_geometry, lp_load_metadata
+from android_lpd import lp_metadata_offset, lp_reserved_size, lp_find_partition
+from android_lpd import lp_unpack, lp_extract_partition, LpPartitionSpec, LpGroupSpec, LpMakeSpec
+from android_lpd import lp_plan, lp_make_image
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def w16(o: list[int], v: int) -> None:
+    o.append(v & 255)
+    o.append((v >> 8) & 255)
+
+
+def w32(o: list[int], v: int) -> None:
+    w16(o, v & 0xFFFF)
+    w16(o, (v >> 16) & 0xFFFF)
+
+
+def w64(o: list[int], v: int) -> None:
+    w32(o, v & 0xFFFFFFFF)
+    w32(o, v >> 32)
+
+
+def wname(o: list[int], s: str) -> None:
+    i: int = 0
+    while i < 36:
+        if i < len(s):
+            o.append(ord(s[i]))
+        else:
+            o.append(0)
+        i += 1
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for c in s:
+        out.append(ord(c))
+    return out
+
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out
+
+
+def hand_tables() -> list[int]:
+    """Two partitions, three extents, two groups, one block device, laid out by hand."""
+    o: list[int] = []
+    wname(o, "system")
+    w32(o, 1)
+    w32(o, 0)
+    w32(o, 2)
+    w32(o, 1)
+    wname(o, "vendor")
+    w32(o, 9)
+    w32(o, 2)
+    w32(o, 1)
+    w32(o, 0)
+    # extents start at 104
+    w64(o, 100)
+    w32(o, 0)
+    w64(o, 2048)
+    w32(o, 0)
+    w64(o, 50)
+    w32(o, 0)
+    w64(o, 4096)
+    w32(o, 0)
+    w64(o, 30)
+    w32(o, 1)
+    w64(o, 0)
+    w32(o, 0)
+    # groups start at 104 + 72 = 176
+    wname(o, "default")
+    w32(o, 0)
+    w64(o, 0)
+    wname(o, "main")
+    w32(o, 1)
+    w64(o, 1 << 33)
+    # block devices start at 176 + 96 = 272
+    w64(o, 2048)
+    w32(o, 1048576)
+    w32(o, 0)
+    w64(o, 5 << 30)
+    wname(o, "super")
+    w32(o, 0)
+    return o
+
+
+def hand_header(tables: list[int], minor: int, flags: int, hsize: int) -> list[int]:
+    h: list[int] = []
+    w32(h, 0x414C5030)
+    w16(h, 10)
+    w16(h, minor)
+    w32(h, hsize)
+    h = h + zeros(32)
+    w32(h, len(tables))
+    h = h + sha256(tables)
+    w32(h, 0)
+    w32(h, 2)
+    w32(h, 52)
+    w32(h, 104)
+    w32(h, 3)
+    w32(h, 24)
+    w32(h, 176)
+    w32(h, 2)
+    w32(h, 48)
+    w32(h, 272)
+    w32(h, 1)
+    w32(h, 64)
+    if hsize == 256:
+        w32(h, flags)
+        h = h + zeros(124)
+    ck: list[int] = sha256(h)
+    return h[0:12] + ck + h[44:len(h)]
+
+
+def hand_blob(minor: int, flags: int, hsize: int) -> list[int]:
+    tb: list[int] = hand_tables()
+    return hand_header(tb, minor, flags, hsize) + tb
+
+
+def parse_fails(data: list[int], check: bool = True) -> bool:
+    try:
+        lp_parse_metadata(data, check)
+    except ValueError:
+        return True
+    return False
+
+
+def geom_fails(data: list[int]) -> bool:
+    try:
+        lp_parse_geometry(data)
+    except ValueError:
+        return True
+    return False
+
+
+def fix_checksums(d: list[int]) -> list[int]:
+    """Recompute tables and header checksums after a deliberate edit."""
+    hs: int = d[8] | (d[9] << 8)
+    ts: int = d[44] | (d[45] << 8) | (d[46] << 16)
+    out: list[int] = d[0:48] + sha256(d[hs:hs + ts]) + d[80:len(d)]
+    hc: list[int] = out[0:12] + zeros(32) + out[44:hs]
+    return out[0:12] + sha256(hc) + out[44:len(out)]
+
+
+def put32(d: list[int], pos: int, v: int) -> list[int]:
+    return d[0:pos] + [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255] + d[pos + 4:len(d)]
+
+
+# ---------------------------------------------------------------- sha256
+t.ok(sha256_hex(text("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc")
+t.ok(sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty")
+t.ok(sha256_hex(text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
+     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 two blocks")
+t.ok(sha256_hex(text("The quick brown fox jumps over the lazy dog")) ==
+     "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592", "sha256 fox")
+msg: list[int] = []
+i: int = 0
+while i < 200:
+    msg.append((i * 7 + 3) & 255)
+    i += 1
+whole: list[int] = sha256(msg)
+for cut in [0, 1, 55, 56, 63, 64, 65, 128, 199, 200]:
+    s: Sha256 = Sha256()
+    s.update(msg[0:cut])
+    s.update(msg[cut:200])
+    t.ok(s.digest() == whole, "sha256 incremental cut " + str(cut))
+bs: Sha256 = Sha256()
+for b in msg:
+    bs.update([b])
+t.ok(bs.digest() == whole, "sha256 byte by byte")
+t.ok(sha256_hex(text("a")) == "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", "sha256 a")
+
+# ---------------------------------------------------------------- metadata
+blob: list[int] = hand_blob(0, 0, 128)
+m: LpMetadata = lp_parse_metadata(blob)
+t.ok(m.major_version == 10 and m.minor_version == 0 and m.header_size == 128, "hand header fields")
+t.ok(len(m.partitions) == 2 and len(m.extents) == 3 and len(m.groups) == 2 and len(m.block_devices) == 1, "hand table counts")
+t.ok(m.partitions[0].name == "system" and m.partitions[0].attributes == 1 and m.partitions[0].num_extents == 2, "hand system")
+t.ok(m.partitions[1].name == "vendor" and m.partitions[1].attributes == 9 and m.partitions[1].first_extent_index == 2, "hand disabled vendor kept")
+t.ok(m.partitions[1].group_index == 0 and m.partitions[0].group_index == 1, "hand group indexes")
+t.ok(m.extents[1].target_data == 4096 and m.extents[2].target_type == 1, "hand extents")
+t.ok(m.groups[1].name == "main" and m.groups[1].maximum_size == (1 << 33) and m.groups[1].flags == 1, "hand groups")
+t.ok(m.block_devices[0].size == (5 << 30) and m.block_devices[0].partition_name == "super", "hand block device")
+t.ok(m.block_devices[0].first_logical_sector == 2048 and m.block_devices[0].alignment == 1048576, "hand block device 2")
+t.ok(lp_build_metadata(m) == blob, "hand v1.0 rebuild is byte-identical")
+t.ok(lp_find_partition(m, "vendor") == 1 and lp_find_partition(m, "nope") == -1, "find partition")
+
+blob2: list[int] = hand_blob(2, 1, 256)
+m2: LpMetadata = lp_parse_metadata(blob2 + zeros(300))
+t.ok(m2.minor_version == 2 and m2.header_size == 256 and m2.flags == 1, "hand v1.2 header with flags")
+t.ok(lp_build_metadata(m2) == blob2, "hand v1.2 rebuild is byte-identical (trailing padding ignored)")
+blob3: list[int] = hand_blob(1, 0, 128)
+t.ok(lp_build_metadata(lp_parse_metadata(blob3)) == blob3, "hand v1.1 rebuild")
+
+# the old read-only parser rejects the disabled partition, the new one does not
+rejected: bool = False
+try:
+    parse_metadata(blob)
+except ValueError:
+    rejected = True
+t.ok(rejected, "old parser still rejects disabled partitions")
+
+# round trip through objects
+mm: LpMetadata = LpMetadata(0, 0,
+    [LpPartition("a", 0, 0, 1, 0), LpPartition("b_empty", 2, 1, 0, 1)],
+    [LogicalExtent(8, 0, 64, 0)], [LpGroup("default", 0, 0), LpGroup("g", 1, 4096)],
+    [LpBlockDevice(64, 4096, 0, 1 << 20, "super", 0)])
+bb: list[int] = lp_build_metadata(mm)
+back: LpMetadata = lp_parse_metadata(bb)
+t.ok(lp_build_metadata(back) == bb, "object round trip")
+t.ok(back.partitions[1].num_extents == 0 and back.groups[1].maximum_size == 4096, "empty partition kept")
+
+# ---------------------------------------------------------------- corrupt metadata
+bad: list[int] = blob[0:len(blob)]
+bad[0] = bad[0] ^ 1
+t.ok(parse_fails(bad), "bad magic")
+bad = blob2[0:len(blob2)]
+bad[200] = bad[200] ^ 1
+t.ok(parse_fails(bad) and not parse_fails(bad, False), "header corruption caught only by checksum")
+bad = blob[0:len(blob)]
+bad[len(bad) - 3] = bad[len(bad) - 3] ^ 0x40
+t.ok(parse_fails(bad), "tables corruption caught by tables checksum")
+bad = blob[0:len(blob)]
+bad[12] = bad[12] ^ 1
+t.ok(parse_fails(bad), "header checksum field corrupted")
+bad = blob[0:len(blob)]
+bad[48] = bad[48] ^ 1
+t.ok(parse_fails(bad), "tables checksum field corrupted")
+t.ok(parse_fails(blob[0:127]), "header truncated")
+t.ok(parse_fails(blob[0:len(blob) - 1]), "tables truncated")
+t.ok(parse_fails([]), "empty input")
+bad = put32(blob, 4, 11)
+t.ok(parse_fails(fix_checksums(bad)), "major version 11")
+bad = put32(blob, 6, 3)
+t.ok(parse_fails(fix_checksums(bad)), "minor version 3")
+bad = put32(blob, 8, 64)
+t.ok(parse_fails(fix_checksums(bad)), "header_size below 128")
+bad = put32(blob, 8, 100000)
+t.ok(parse_fails(fix_checksums(bad)), "header_size beyond data")
+# table beyond tables_size, checksums repaired so only the bounds check can fail
+bad = put32(blob, 84, 200)
+t.ok(parse_fails(fix_checksums(bad)), "partition count too large")
+bad = put32(blob, 92, 100000)
+t.ok(parse_fails(fix_checksums(bad)), "extent table offset out of bounds")
+bad = put32(blob, 96, 0x7FFFFFFF)
+t.ok(parse_fails(fix_checksums(bad)), "extent count overflow")
+bad = put32(blob, 100, 8)
+t.ok(parse_fails(fix_checksums(bad)), "extent entry size too small")
+bad = put32(blob, 108, 5)
+t.ok(parse_fails(fix_checksums(bad)), "group table out of bounds")
+bad = put32(blob, 120, 2)
+t.ok(parse_fails(fix_checksums(bad)), "block device table out of bounds")
+bad = put32(blob, 128 + 104 - 104 + 40, 1)   # partition 0 first_extent_index = 1 -> 1+2 = 3 ok
+t.ok(not parse_fails(fix_checksums(bad)), "extent range ending exactly at the table is fine")
+bad = put32(blob, 128 + 44, 4)               # partition 0 num_extents = 4
+t.ok(parse_fails(fix_checksums(bad)), "partition extent range out of bounds")
+bad = put32(blob, 128 + 48, 9)               # partition 0 group_index = 9
+t.ok(parse_fails(fix_checksums(bad)), "partition group index out of bounds")
+bad = put32(blob, 128 + 104 + 8, 7)          # extent 0 target_type = 7
+t.ok(parse_fails(fix_checksums(bad)), "unknown extent target type")
+t.ok(parse_fails(fix_checksums(blob2[0:12] + blob2[12:len(blob2)])[0:200]), "v1.2 truncated header")
+
+# ---------------------------------------------------------------- geometry
+g: LpGeometry = LpGeometry(65536, 2, 4096)
+gb: list[int] = lp_build_geometry(g)
+t.ok(len(gb) == 52 and gb[0] == 0x67 and gb[1] == 0x44 and gb[2] == 0x6c and gb[3] == 0x61, "geometry magic gDla and size")
+t.ok(gb[4] == 52 and gb[40] == 0 and gb[41] == 0 and gb[42] == 1, "geometry fields")
+g2: LpGeometry = lp_parse_geometry(gb)
+t.ok(g2.metadata_max_size == 65536 and g2.metadata_slot_count == 2 and g2.logical_block_size == 4096, "geometry parse")
+t.ok(lp_build_geometry(g2) == gb, "geometry rebuild")
+t.ok(lp_parse_geometry(lp_geometry_block(g)).metadata_slot_count == 2 and len(lp_geometry_block(g)) == 4096, "geometry block")
+bad = gb[0:52]
+bad[0] = 0
+t.ok(geom_fails(bad), "geometry bad magic")
+bad = gb[0:52]
+bad[41] = bad[41] ^ 1
+t.ok(geom_fails(bad), "geometry body corruption (checksum)")
+bad = gb[0:52]
+bad[20] = bad[20] ^ 1
+t.ok(geom_fails(bad), "geometry checksum corruption")
+t.ok(geom_fails(gb[0:51]), "geometry truncated")
+bad = put32(gb, 4, 51)
+t.ok(geom_fails(bad), "geometry struct_size too small")
+bad = put32(gb, 4, 9000)
+t.ok(geom_fails(bad), "geometry struct_size beyond data")
+t.ok(lp_metadata_offset(g, 0, False) == 12288 and lp_metadata_offset(g, 1, False) == 12288 + 65536, "primary slot offsets")
+t.ok(lp_metadata_offset(g, 0, True) == 12288 + 131072 and lp_metadata_offset(g, 1, True) == 12288 + 196608, "backup slot offsets")
+t.ok(lp_reserved_size(g) == 12288 + 262144, "reserved size")
+slot_bad: bool = False
+try:
+    lp_metadata_offset(g, 2, False)
+except ValueError:
+    slot_bad = True
+t.ok(slot_bad, "slot out of range")
+for badg in [LpGeometry(0, 2, 4096), LpGeometry(100, 2, 4096), LpGeometry(4096, 0, 4096), LpGeometry(4096, 2, 100)]:
+    refused: bool = False
+    try:
+        lp_build_geometry(badg)
+    except ValueError:
+        refused = True
+    t.ok(refused, "invalid geometry refused")
+
+# ---------------------------------------------------------------- lpmake -> lpunpack
+def pattern(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    k: int = 0
+    while k < n:
+        out.append((k * 31 + seed + (k >> 8)) & 255)
+        k += 1
+    return out
+
+
+def small_spec() -> LpMakeSpec:
+    s: LpMakeSpec = LpMakeSpec(262144)
+    s.metadata_max_size = 4096
+    s.slot_count = 2
+    s.alignment = 4096
+    s.groups = [LpGroupSpec("main", 60000, 0)]
+    s.partitions = [LpPartitionSpec("system", "main", 20000, 1, ""),
+                    LpPartitionSpec("vendor", "main", 8192, 1, ""),
+                    LpPartitionSpec("product", "main", 0, 1, ""),
+                    LpPartitionSpec("odm", "", 4097, 0, "")]
+    return s
+
+
+def make_fails(s: LpMakeSpec) -> bool:
+    try:
+        lp_plan(s)
+    except ValueError:
+        return True
+    return False
+
+
+spec: LpMakeSpec = small_spec()
+plan = lp_plan(spec)
+t.ok(plan.geometry.metadata_max_size == 4096 and plan.geometry.logical_block_size == 4096, "plan geometry")
+t.ok(plan.starts[0] == 28672 and plan.sizes[0] == 20480, "system placed at the first aligned sector")
+t.ok(plan.starts[1] == 49152 and plan.sizes[1] == 8192, "vendor follows, logical-block aligned")
+t.ok(plan.sizes[2] == 0 and plan.metadata.partitions[2].num_extents == 0, "empty partition has no extent")
+t.ok(plan.starts[3] == 57344 and plan.sizes[3] == 8192, "odm size rounded up to 4096")
+t.ok(plan.metadata.block_devices[0].first_logical_sector == 56 and plan.metadata.block_devices[0].size == 262144, "block device")
+t.ok(plan.metadata.groups[0].name == "default" and plan.metadata.groups[1].name == "main", "default group first")
+t.ok(plan.metadata.partitions[3].group_index == 0 and plan.metadata.partitions[0].group_index == 1, "group indexes")
+t.ok(plan.metadata.extents[0].num_sectors == 40 and plan.metadata.extents[0].target_data == 56, "system extent")
+
+d0: list[int] = pattern(20000, 1)
+d1: list[int] = pattern(8192, 2)
+d3: list[int] = pattern(100, 3)
+img: list[int] = lp_make_image(spec, [d0, d1, [], d3])
+t.ok(len(img) == 262144, "image size equals device size")
+t.ok(img[4096:4096 + 52] == lp_build_geometry(plan.geometry) and img[8192:8192 + 52] == img[4096:4096 + 52], "geometry and backup written")
+t.ok(img[4096 + 52:8192] == zeros(8192 - 4096 - 52), "geometry block padded")
+t.ok(img[12288:12288 + len(plan.blob)] == plan.blob and img[12288 + 4096:12288 + 4096 + len(plan.blob)] == plan.blob, "primary slots")
+t.ok(img[12288 + 8192:12288 + 8192 + len(plan.blob)] == plan.blob and img[12288 + 12288:12288 + 12288 + len(plan.blob)] == plan.blob, "backup slots")
+t.ok(img[12288 + len(plan.blob):12288 + 4096] == zeros(4096 - len(plan.blob)), "slot padded with zeros")
+t.ok(img[28672:28672 + 20000] == d0 and img[28672 + 20000:49152] == zeros(480), "system data and tail zeros")
+loaded: LpMetadata = lp_load_metadata(img, 0)
+t.ok(lp_build_metadata(loaded) == plan.blob, "image metadata rebuilds byte for byte")
+t.ok(lp_load_metadata(img, 1).partitions[1].name == "vendor", "slot 1 readable")
+t.ok(lp_load_geometry(img).metadata_slot_count == 2, "geometry from image")
+out = lp_unpack(img, 0)
+t.ok(len(out) == 3, "empty partition is skipped by unpack")
+t.ok(out[0].name == "system" and out[0].data == d0 + zeros(480), "unpack system")
+t.ok(out[1].name == "vendor" and out[1].data == d1, "unpack vendor")
+t.ok(out[2].name == "odm" and out[2].data == d3 + zeros(8192 - 100), "unpack odm")
+# parse -> build of the whole super image is stable: rebuild from the unpacked parts
+spec2: LpMakeSpec = small_spec()
+img2: list[int] = lp_make_image(spec2, [out[0].data[0:20000], out[1].data, [], out[2].data[0:100]])
+t.ok(img2 == img, "lpmake(lpunpack(image)) equals the original image")
+
+# corrupt primary geometry / primary metadata -> backups are used
+dmg: list[int] = img[0:len(img)]
+dmg[4096 + 10] = dmg[4096 + 10] ^ 0xFF
+t.ok(lp_load_geometry(dmg).metadata_max_size == 4096, "backup geometry used")
+dmg[12288 + 200] = dmg[12288 + 200] ^ 0xFF
+t.ok(lp_build_metadata(lp_load_metadata(dmg, 0)) == plan.blob, "backup metadata used")
+dmg[12288 + 12288 + 200] = dmg[12288 + 12288 + 200] ^ 0xFF
+dmg[12288 + 8192 + 200] = dmg[12288 + 8192 + 200] ^ 0xFF
+failed_load: bool = False
+try:
+    lp_load_metadata(dmg, 0)
+except ValueError:
+    failed_load = True
+t.ok(failed_load, "both copies damaged raises")
+dmg[8192 + 10] = dmg[8192 + 10] ^ 0xFF
+failed_load = False
+try:
+    lp_load_geometry(dmg)
+except ValueError:
+    failed_load = True
+t.ok(failed_load, "both geometries damaged raises")
+t.ok(lp_load_metadata(img, 1).partitions[0].name == "system", "slot 1 unaffected")
+no_slot: bool = False
+try:
+    lp_load_metadata(img, 2)
+except ValueError:
+    no_slot = True
+t.ok(no_slot, "metadata slot 2 does not exist")
+
+# unpack safety: extents outside the image, other block devices
+shortimg: list[int] = img[0:40000]
+oob: bool = False
+try:
+    lp_unpack(shortimg, 0)
+except ValueError:
+    oob = True
+t.ok(oob, "truncated image: extent outside the image raises")
+mx: LpMetadata = lp_load_metadata(img, 0)
+mx.extents[0].target_source = 1
+oth: bool = False
+try:
+    lp_extract_partition(img, mx, mx.partitions[0])
+except ValueError:
+    oth = True
+t.ok(oth, "extent on another block device raises")
+mx.extents[0].target_source = 0
+mx.extents[0].target_data = 1 << 40
+big: bool = False
+try:
+    lp_extract_partition(img, mx, mx.partitions[0])
+except ValueError:
+    big = True
+t.ok(big, "huge target sector raises")
+mz: LpMetadata = lp_load_metadata(img, 0)
+mz.extents[0].target_type = 1
+t.ok(lp_extract_partition(img, mz, mz.partitions[0]) == zeros(40 * 512), "ZERO extent yields zeros")
+
+# plan errors
+s1: LpMakeSpec = small_spec()
+s1.partitions.append(LpPartitionSpec("system", "main", 4096, 0, ""))
+t.ok(make_fails(s1), "duplicate partition name")
+s1 = small_spec()
+s1.partitions.append(LpPartitionSpec("x", "nogroup", 4096, 0, ""))
+t.ok(make_fails(s1), "unknown group")
+s1 = small_spec()
+s1.partitions.append(LpPartitionSpec("big", "main", 30000, 0, ""))
+t.ok(make_fails(s1), "group maximum exceeded")
+s1 = small_spec()
+s1.partitions.append(LpPartitionSpec("huge", "", 1 << 30, 0, ""))
+t.ok(make_fails(s1), "partition does not fit in the device")
+s1 = small_spec()
+s1.partitions.append(LpPartitionSpec("abcdefghijklmnopqrstuvwxyz0123456789", "", 4096, 0, ""))
+t.ok(make_fails(s1), "name too long")
+s1 = small_spec()
+s1.partitions.append(LpPartitionSpec("", "", 4096, 0, ""))
+t.ok(make_fails(s1), "empty name")
+s1 = small_spec()
+s1.metadata_max_size = 512
+t.ok(make_fails(s1), "metadata larger than metadata_max_size")
+s1 = small_spec()
+s1.device_size = 20000
+t.ok(make_fails(s1), "device size not a multiple of 512")
+s1 = small_spec()
+s1.device_size = 16384
+t.ok(make_fails(s1), "device too small for the metadata")
+s1 = small_spec()
+s1.logical_block_size = 1000
+t.ok(make_fails(s1), "bad logical block size")
+s1 = small_spec()
+s1.alignment = 0
+t.ok(make_fails(s1), "zero alignment")
+s1 = small_spec()
+s1.header_flags = 1
+t.ok(make_fails(s1), "flags need minor 2")
+s1.minor_version = 2
+t.ok(not make_fails(s1) and lp_plan(s1).blob[8] == 0 and lp_plan(s1).metadata.header_size == 0, "flags with minor 2 build a 256-byte header")
+t.ok(len(lp_plan(s1).blob) - len(lp_plan(small_spec()).blob) == 128, "256-byte header is 128 bytes longer")
+
+# AOSP-style per-partition alignment
+s3: LpMakeSpec = small_spec()
+s3.partition_alignment = 16384
+s3.groups = []
+s3.partitions = [LpPartitionSpec("a", "", 5000, 0, ""), LpPartitionSpec("b", "", 5000, 0, "")]
+p3 = lp_plan(s3)
+t.ok(p3.starts[0] == 32768 and p3.starts[1] == 49152, "partition_alignment aligns every partition")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

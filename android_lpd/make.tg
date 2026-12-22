@@ -1,0 +1,265 @@
+"""lpmake: plan and build a raw super image from a partition specification.
+
+Layout produced (the same as AOSP lpmake for a single block device):
+geometry + backup geometry, metadata for every slot (the same table in each,
+padded with zeros to `metadata_max_size`), the backup copies, then the
+partitions placed one after another from the first aligned logical sector.
+"""
+
+from android_lpd.parser import LogicalExtent
+from android_lpd.lp import LpGeometry, LpPartition, LpGroup, LpBlockDevice, LpMetadata
+from android_lpd.lp import lp_build_geometry, lp_geometry_block, lp_build_metadata
+from android_lpd.lp import lp_metadata_offset, lp_reserved_size
+from android_lpd.lp import LP_SECTOR_SIZE, LP_PRIMARY_GEOMETRY_OFFSET, LP_BACKUP_GEOMETRY_OFFSET
+from android_lpd.lp import LP_TARGET_TYPE_LINEAR, LP_NAME_SIZE
+
+
+class LpPartitionSpec:
+    """One partition to create. `image` is a path used by the file API ("" = zeros)."""
+    name: str
+    group: str
+    size: int
+    attributes: int
+    image: str
+
+    def __init__(self, name: str, group: str, size: int, attributes: int, image: str) -> None:
+        self.name = name
+        self.group = group
+        self.size = size
+        self.attributes = attributes
+        self.image = image
+
+
+class LpGroupSpec:
+    name: str
+    maximum_size: int
+    flags: int
+
+    def __init__(self, name: str, maximum_size: int, flags: int) -> None:
+        self.name = name
+        self.maximum_size = maximum_size
+        self.flags = flags
+
+
+class LpMakeSpec:
+    """Everything lpmake needs. Defaults: 65536-byte metadata, 2 slots, 1 MiB
+    alignment, 4096-byte logical blocks, partitions aligned to logical blocks
+    (set `partition_alignment` to `alignment` to align each one like AOSP)."""
+    device_size: int
+    metadata_max_size: int
+    slot_count: int
+    alignment: int
+    alignment_offset: int
+    logical_block_size: int
+    partition_alignment: int
+    super_name: str
+    minor_version: int
+    header_flags: int
+    groups: list[LpGroupSpec]
+    partitions: list[LpPartitionSpec]
+
+    def __init__(self, device_size: int) -> None:
+        self.device_size = device_size
+        self.metadata_max_size = 65536
+        self.slot_count = 2
+        self.alignment = 1048576
+        self.alignment_offset = 0
+        self.logical_block_size = 4096
+        self.partition_alignment = 0
+        self.super_name = "super"
+        self.minor_version = 0
+        self.header_flags = 0
+        self.groups = []
+        self.partitions = []
+
+
+class LpPlan:
+    """Result of planning: geometry, metadata, the metadata bytes (unpadded) and,
+    per partition, its byte offset in the image and its rounded size."""
+    geometry: LpGeometry
+    metadata: LpMetadata
+    blob: list[int]
+    starts: list[int]
+    sizes: list[int]
+    end: int
+
+    def __init__(self, geometry: LpGeometry, metadata: LpMetadata, blob: list[int],
+                 starts: list[int], sizes: list[int], end: int) -> None:
+        self.geometry = geometry
+        self.metadata = metadata
+        self.blob = blob
+        self.starts = starts
+        self.sizes = sizes
+        self.end = end
+
+
+def _align_up(v: int, a: int) -> int:
+    return (v + a - 1) // a * a
+
+
+def _check_name(name: str, what: str) -> None:
+    if len(name) == 0 or len(name) >= LP_NAME_SIZE:
+        raise ValueError("lpmake: " + what + " name must be 1 to 35 characters: " + name)
+
+
+def lp_plan(spec: LpMakeSpec) -> LpPlan:
+    """Validate `spec` and compute the exact layout. Raises ValueError when
+    the partitions do not fit, a group limit is exceeded, a name is duplicated
+    or too long, or a size/alignment is invalid."""
+    if spec.device_size <= 0 or spec.device_size % LP_SECTOR_SIZE != 0:
+        raise ValueError("lpmake: device_size must be a positive multiple of 512")
+    if spec.logical_block_size <= 0 or spec.logical_block_size % LP_SECTOR_SIZE != 0:
+        raise ValueError("lpmake: logical_block_size must be a positive multiple of 512")
+    if spec.alignment <= 0 or spec.alignment % LP_SECTOR_SIZE != 0:
+        raise ValueError("lpmake: alignment must be a positive multiple of 512")
+    pal: int = spec.partition_alignment
+    if pal == 0:
+        pal = spec.logical_block_size
+    if pal < 0 or pal % LP_SECTOR_SIZE != 0:
+        raise ValueError("lpmake: partition_alignment must be a multiple of 512")
+    if spec.alignment_offset < 0 or spec.alignment_offset % LP_SECTOR_SIZE != 0:
+        raise ValueError("lpmake: alignment_offset must be a multiple of 512")
+    if spec.header_flags != 0 and spec.minor_version < 2:
+        raise ValueError("lpmake: header flags need minor version 2")
+    _check_name(spec.super_name, "block device")
+    geometry: LpGeometry = LpGeometry(spec.metadata_max_size, spec.slot_count, spec.logical_block_size)
+    lp_build_geometry(geometry)
+    reserved: int = lp_reserved_size(geometry)
+    first: int = _align_up(reserved + spec.alignment_offset, spec.alignment) - spec.alignment_offset
+    if first + LP_SECTOR_SIZE > spec.device_size:
+        raise ValueError("lpmake: device is too small for the metadata")
+
+    groups: list[LpGroup] = [LpGroup("default", 0, 0)]
+    for gs in spec.groups:
+        _check_name(gs.name, "group")
+        if gs.maximum_size < 0:
+            raise ValueError("lpmake: group size is negative: " + gs.name)
+        if gs.name == "default":
+            groups[0] = LpGroup("default", gs.flags, gs.maximum_size)
+        else:
+            k: int = 0
+            while k < len(groups):
+                if groups[k].name == gs.name:
+                    raise ValueError("lpmake: duplicate group: " + gs.name)
+                k += 1
+            groups.append(LpGroup(gs.name, gs.flags, gs.maximum_size))
+    used: list[int] = []
+    for g in groups:
+        used.append(0)
+
+    parts: list[LpPartition] = []
+    extents: list[LogicalExtent] = []
+    starts: list[int] = []
+    sizes: list[int] = []
+    cursor: int = first
+    for ps in spec.partitions:
+        _check_name(ps.name, "partition")
+        if ps.size < 0:
+            raise ValueError("lpmake: partition size is negative: " + ps.name)
+        j: int = 0
+        while j < len(parts):
+            if parts[j].name == ps.name:
+                raise ValueError("lpmake: duplicate partition: " + ps.name)
+            j += 1
+        gname: str = ps.group
+        if gname == "":
+            gname = "default"
+        gi: int = -1
+        j = 0
+        while j < len(groups):
+            if groups[j].name == gname:
+                gi = j
+            j += 1
+        if gi < 0:
+            raise ValueError("lpmake: unknown group " + gname + " for partition " + ps.name)
+        asize: int = _align_up(ps.size, spec.logical_block_size)
+        used[gi] += asize
+        if groups[gi].maximum_size > 0 and used[gi] > groups[gi].maximum_size:
+            raise ValueError("lpmake: group " + gname + " exceeds its maximum size")
+        first_extent: int = len(extents)
+        count: int = 0
+        start: int = cursor
+        if asize > 0:
+            start = _align_up(cursor + spec.alignment_offset, pal) - spec.alignment_offset
+            if start + asize > spec.device_size:
+                raise ValueError("lpmake: partition " + ps.name + " does not fit in the device")
+            extents.append(LogicalExtent(asize // LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, start // LP_SECTOR_SIZE, 0))
+            count = 1
+            cursor = start + asize
+        parts.append(LpPartition(ps.name, ps.attributes, first_extent, count, gi))
+        starts.append(start)
+        sizes.append(asize)
+    devices: list[LpBlockDevice] = [LpBlockDevice(first // LP_SECTOR_SIZE, spec.alignment, spec.alignment_offset,
+                                                  spec.device_size, spec.super_name, 0)]
+    meta: LpMetadata = LpMetadata(spec.minor_version, spec.header_flags, parts, extents, groups, devices)
+    blob: list[int] = lp_build_metadata(meta)
+    if len(blob) > spec.metadata_max_size:
+        raise ValueError("lpmake: metadata is " + str(len(blob)) + " bytes, more than metadata_max_size")
+    return LpPlan(geometry, meta, blob, starts, sizes, cursor)
+
+
+def lp_head_pieces(plan: LpPlan) -> list[list[int]]:
+    """The non-zero byte runs that precede the partition data (geometry,
+    backup geometry, primary slots, backup slots). Write piece i at byte
+    offset lp_head_offsets(plan)[i]; everything else is zero."""
+    out: list[list[int]] = []
+    gblock: list[int] = lp_geometry_block(plan.geometry)
+    out.append(gblock)
+    out.append(gblock)
+    s: int = 0
+    while s < plan.geometry.metadata_slot_count:
+        out.append(plan.blob)
+        s += 1
+    s = 0
+    while s < plan.geometry.metadata_slot_count:
+        out.append(plan.blob)
+        s += 1
+    return out
+
+
+def lp_head_offsets(plan: LpPlan) -> list[int]:
+    """Byte offsets matching lp_head_pieces: geometry, backup geometry, primary
+    slots, backup slots."""
+    out: list[int] = [LP_PRIMARY_GEOMETRY_OFFSET, LP_BACKUP_GEOMETRY_OFFSET]
+    s: int = 0
+    while s < plan.geometry.metadata_slot_count:
+        out.append(lp_metadata_offset(plan.geometry, s, False))
+        s += 1
+    s = 0
+    while s < plan.geometry.metadata_slot_count:
+        out.append(lp_metadata_offset(plan.geometry, s, True))
+        s += 1
+    return out
+
+
+def lp_make_image(spec: LpMakeSpec, data: list[list[int]]) -> list[int]:
+    """Build the whole raw super image in memory. `data[i]` holds the contents
+    of partition i (shorter than its size is zero padded; an empty list means
+    all zeros; `data` may be shorter than the partition list)."""
+    plan: LpPlan = lp_plan(spec)
+    image: list[int] = []
+    i: int = 0
+    while i < spec.device_size:
+        image.append(0)
+        i += 1
+    pieces: list[list[int]] = lp_head_pieces(plan)
+    offsets: list[int] = lp_head_offsets(plan)
+    i = 0
+    while i < len(pieces):
+        k: int = 0
+        piece: list[int] = pieces[i]
+        while k < len(piece):
+            image[offsets[i] + k] = piece[k]
+            k += 1
+        i += 1
+    i = 0
+    while i < len(data) and i < len(spec.partitions):
+        d: list[int] = data[i]
+        if len(d) > spec.partitions[i].size:
+            raise ValueError("lpmake: data of " + spec.partitions[i].name + " is larger than its size")
+        k = 0
+        while k < len(d):
+            image[plan.starts[i] + k] = d[k]
+            k += 1
+        i += 1
+    return image

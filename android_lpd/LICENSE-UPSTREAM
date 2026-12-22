@@ -1,0 +1,9 @@
+Format definition: Android Open Source Project, system/core/fs_mgr/liblp/include/liblp/metadata_format.h
+Copyright (C) 2018 The Android Open Source Project
+Licensed under the Apache License, Version 2.0 (the license text is in LICENSE-APACHE).
+
+This module contains no AOSP source code. It is written from the on-disk layout
+described by that header (geometry, header, partition/extent/group/block-device
+tables, slot placement) and checked against hand-built vectors.
+
+SHA-256 follows FIPS 180-4 and is checked against the published test vectors.

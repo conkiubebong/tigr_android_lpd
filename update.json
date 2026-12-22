@@ -1,16 +1,22 @@
 {
   "name": "tigr_android_lpd",
-  "description": "Bounded Android dynamic-partition metadata reader for super images.",
-  "summary": "Read Android super-image logical partition metadata with bounded byte-range validation.",
+  "description": "Android dynamic partitions (liblp) in pure Tigr: parse, verify and rebuild super-image metadata, lpunpack and lpmake.",
+  "summary": "Parse and verify liblp geometry and metadata (SHA-256 checksums, bounds, slots, backups), rebuild them byte for byte, unpack logical partitions from a raw super image and build super images from partition specs, in memory and on disk.",
   "domain": "android-device",
-  "use_when": "Inspect Android super images and map logical partition extents before launching a guest.",
+  "use_when": "Inspect, unpack (lpunpack) or create (lpmake) Android super images and dynamic-partition metadata; expand a sparse super.img to raw first with tigr_sparse_img.",
   "keywords": [
     "android",
     "dynamic partitions",
     "super image",
+    "super.img",
     "liblp",
+    "lpunpack",
+    "lpmake",
+    "lpdump",
     "logical partitions",
-    "extents"
+    "extents",
+    "sha256",
+    "rom"
   ],
   "latest": "v0.1.0",
   "versions": {

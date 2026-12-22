@@ -1,0 +1,490 @@
+"""Android liblp (dynamic partitions) metadata: geometry, header and tables.
+
+Layout from AOSP fs_mgr/liblp metadata_format.h (written from the format, no
+source copied). All integers are little-endian.
+
+    0..4095        reserved
+    4096           geometry (4096-byte block), 8192: backup geometry
+    12288          metadata slot copies, `metadata_max_size` bytes each
+    12288 + max*slot_count   backup metadata slot copies
+
+Geometry is 52 bytes: magic 'gDla' (0x616c4467), struct_size, sha256 checksum,
+metadata_max_size, metadata_slot_count, logical_block_size.
+Metadata is a 128-byte header (256 with flags, minor >= 2) followed by four
+tables: partitions (52 B), extents (24 B), groups (48 B), block devices (64 B).
+Header and tables carry SHA-256 checksums. `lp_parse_*` verify checksums and all
+bounds; `lp_build_*` produce the exact bytes back.
+"""
+
+from android_lpd.parser import LogicalExtent
+from android_lpd.sha256 import sha256
+
+LP_GEOMETRY_MAGIC: int = 0x616c4467
+LP_HEADER_MAGIC_V: int = 0x414C5030
+LP_MAJOR: int = 10
+LP_MINOR_MAX: int = 2
+LP_SECTOR_SIZE: int = 512
+LP_RESERVED_BYTES: int = 4096
+LP_GEOMETRY_SIZE: int = 4096
+LP_GEOMETRY_STRUCT_SIZE: int = 52
+LP_PRIMARY_GEOMETRY_OFFSET: int = 4096
+LP_BACKUP_GEOMETRY_OFFSET: int = 8192
+LP_METADATA_START: int = 12288
+LP_HEADER_V10_SIZE: int = 128
+LP_HEADER_V12_SIZE: int = 256
+LP_PARTITION_ENTRY_SIZE: int = 52
+LP_EXTENT_ENTRY_SIZE: int = 24
+LP_GROUP_ENTRY_SIZE: int = 48
+LP_BLOCK_DEVICE_ENTRY_SIZE: int = 64
+LP_NAME_SIZE: int = 36
+
+LP_PARTITION_READONLY: int = 1
+LP_PARTITION_SLOT_SUFFIXED: int = 2
+LP_PARTITION_UPDATED: int = 4
+LP_PARTITION_DISABLED: int = 8
+LP_GROUP_SLOT_SUFFIXED: int = 1
+LP_BLOCK_DEVICE_SLOT_SUFFIXED: int = 1
+LP_HEADER_OVERLAYS_ACTIVE: int = 1
+
+LP_TARGET_TYPE_LINEAR: int = 0
+LP_TARGET_TYPE_ZERO: int = 1
+
+
+class LpGeometry:
+    metadata_max_size: int
+    metadata_slot_count: int
+    logical_block_size: int
+
+    def __init__(self, metadata_max_size: int, metadata_slot_count: int,
+                 logical_block_size: int) -> None:
+        self.metadata_max_size = metadata_max_size
+        self.metadata_slot_count = metadata_slot_count
+        self.logical_block_size = logical_block_size
+
+
+class LpPartition:
+    name: str
+    attributes: int
+    first_extent_index: int
+    num_extents: int
+    group_index: int
+
+    def __init__(self, name: str, attributes: int, first_extent_index: int,
+                 num_extents: int, group_index: int) -> None:
+        self.name = name
+        self.attributes = attributes
+        self.first_extent_index = first_extent_index
+        self.num_extents = num_extents
+        self.group_index = group_index
+
+
+class LpGroup:
+    name: str
+    flags: int
+    maximum_size: int
+
+    def __init__(self, name: str, flags: int, maximum_size: int) -> None:
+        self.name = name
+        self.flags = flags
+        self.maximum_size = maximum_size
+
+
+class LpBlockDevice:
+    first_logical_sector: int
+    alignment: int
+    alignment_offset: int
+    size: int
+    partition_name: str
+    flags: int
+
+    def __init__(self, first_logical_sector: int, alignment: int, alignment_offset: int,
+                 size: int, partition_name: str, flags: int) -> None:
+        self.first_logical_sector = first_logical_sector
+        self.alignment = alignment
+        self.alignment_offset = alignment_offset
+        self.size = size
+        self.partition_name = partition_name
+        self.flags = flags
+
+
+class LpMetadata:
+    """One metadata copy. `header_size` 0 means choose 128 (no flags, minor < 2)
+    or 256 when building."""
+    major_version: int
+    minor_version: int
+    header_size: int
+    flags: int
+    partitions: list[LpPartition]
+    extents: list[LogicalExtent]
+    groups: list[LpGroup]
+    block_devices: list[LpBlockDevice]
+
+    def __init__(self, minor_version: int, flags: int, partitions: list[LpPartition],
+                 extents: list[LogicalExtent], groups: list[LpGroup],
+                 block_devices: list[LpBlockDevice]) -> None:
+        self.major_version = LP_MAJOR
+        self.minor_version = minor_version
+        self.header_size = 0
+        self.flags = flags
+        self.partitions = partitions
+        self.extents = extents
+        self.groups = groups
+        self.block_devices = block_devices
+
+
+def _g16(d: list[int], p: int) -> int:
+    return d[p] | (d[p + 1] << 8)
+
+
+def _g32(d: list[int], p: int) -> int:
+    return d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)
+
+
+def _g64(d: list[int], p: int) -> int:
+    return _g32(d, p) | (_g32(d, p + 4) << 32)
+
+
+def _p16(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+
+
+def _p32(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 24) & 255)
+
+
+def _p64(out: list[int], v: int) -> None:
+    _p32(out, v & 0xFFFFFFFF)
+    _p32(out, (v >> 32) & 0xFFFFFFFF)
+
+
+def _zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out
+
+
+def _read_name(d: list[int], pos: int) -> str:
+    out: str = ""
+    i: int = 0
+    while i < LP_NAME_SIZE and d[pos + i] != 0:
+        out = out + chr(d[pos + i])
+        i += 1
+    return out
+
+
+def _put_name(out: list[int], name: str) -> None:
+    if len(name) > LP_NAME_SIZE:
+        raise ValueError("liblp: name is longer than 36 bytes: " + name)
+    i: int = 0
+    while i < len(name):
+        c: int = ord(name[i])
+        if c < 1 or c > 255:
+            raise ValueError("liblp: name has an unrepresentable character: " + name)
+        out.append(c)
+        i += 1
+    while i < LP_NAME_SIZE:
+        out.append(0)
+        i += 1
+
+
+def _with_zero(d: list[int], pos: int, n: int) -> list[int]:
+    """Copy of d[0:...] with n bytes at pos set to zero (checksum fields)."""
+    out: list[int] = d[0:pos]
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out + d[pos + n:len(d)]
+
+
+# ---------------------------------------------------------------- geometry
+
+def lp_build_geometry(g: LpGeometry) -> list[int]:
+    """The 52-byte geometry structure with its checksum filled in."""
+    if g.metadata_max_size <= 0 or g.metadata_max_size % LP_SECTOR_SIZE != 0:
+        raise ValueError("liblp: metadata_max_size must be a positive multiple of 512")
+    if g.metadata_slot_count < 1:
+        raise ValueError("liblp: metadata_slot_count must be at least 1")
+    if g.logical_block_size <= 0 or g.logical_block_size % LP_SECTOR_SIZE != 0:
+        raise ValueError("liblp: logical_block_size must be a positive multiple of 512")
+    body: list[int] = []
+    _p32(body, LP_GEOMETRY_MAGIC)
+    _p32(body, LP_GEOMETRY_STRUCT_SIZE)
+    body = body + _zeros(32)
+    _p32(body, g.metadata_max_size)
+    _p32(body, g.metadata_slot_count)
+    _p32(body, g.logical_block_size)
+    digest: list[int] = sha256(body)
+    return body[0:8] + digest + body[40:52]
+
+
+def lp_geometry_block(g: LpGeometry) -> list[int]:
+    """The 4096-byte block stored at offset 4096 (and again at 8192)."""
+    s: list[int] = lp_build_geometry(g)
+    return s + _zeros(LP_GEOMETRY_SIZE - len(s))
+
+
+def lp_parse_geometry(data: list[int]) -> LpGeometry:
+    """Parse and verify a geometry structure (magic, size, sha256, values)."""
+    if len(data) < LP_GEOMETRY_STRUCT_SIZE:
+        raise ValueError("liblp: geometry is truncated")
+    if _g32(data, 0) != LP_GEOMETRY_MAGIC:
+        raise ValueError("liblp: geometry magic is invalid")
+    size: int = _g32(data, 4)
+    if size < LP_GEOMETRY_STRUCT_SIZE or size > len(data):
+        raise ValueError("liblp: geometry struct_size is invalid")
+    copy: list[int] = _with_zero(data[0:size], 8, 32)
+    want: list[int] = sha256(copy)
+    if data[8:40] != want:
+        raise ValueError("liblp: geometry checksum mismatch")
+    g: LpGeometry = LpGeometry(_g32(data, 40), _g32(data, 44), _g32(data, 48))
+    if g.metadata_max_size <= 0 or g.metadata_max_size % LP_SECTOR_SIZE != 0:
+        raise ValueError("liblp: geometry metadata_max_size is invalid")
+    if g.metadata_slot_count < 1:
+        raise ValueError("liblp: geometry metadata_slot_count is invalid")
+    if g.logical_block_size <= 0 or g.logical_block_size % LP_SECTOR_SIZE != 0:
+        raise ValueError("liblp: geometry logical_block_size is invalid")
+    return g
+
+
+def lp_metadata_offset(g: LpGeometry, slot: int, backup: bool) -> int:
+    """Byte offset of metadata slot `slot` (primary, or backup copy)."""
+    if slot < 0 or slot >= g.metadata_slot_count:
+        raise ValueError("liblp: metadata slot out of range")
+    off: int = LP_METADATA_START + g.metadata_max_size * slot
+    if backup:
+        off += g.metadata_max_size * g.metadata_slot_count
+    return off
+
+
+def lp_reserved_size(g: LpGeometry) -> int:
+    """Bytes before the first logical partition area: 12288 + 2*max*slots."""
+    return LP_METADATA_START + 2 * g.metadata_max_size * g.metadata_slot_count
+
+
+# ---------------------------------------------------------------- metadata
+
+def _check_table(tables_size: int, offset: int, count: int, size: int, minimum: int, what: str) -> None:
+    if size < minimum:
+        raise ValueError("liblp: " + what + " entry size is too small")
+    if count > 0:
+        if count > 0x7FFFFFFF // size:
+            raise ValueError("liblp: " + what + " table overflows")
+        if offset + count * size > tables_size:
+            raise ValueError("liblp: " + what + " table is out of bounds")
+    elif offset > tables_size:
+        raise ValueError("liblp: " + what + " table offset is out of bounds")
+
+
+def lp_parse_metadata(data: list[int], check: bool = True) -> LpMetadata:
+    """Parse one metadata copy. `data` starts at the header and may carry
+    trailing padding. With `check` the header and tables sha256 are verified.
+    Partitions marked disabled are kept. Raises ValueError for any malformed
+    field, checksum mismatch or table that leaves the metadata."""
+    if len(data) < LP_HEADER_V10_SIZE:
+        raise ValueError("liblp: metadata header is truncated")
+    if _g32(data, 0) != LP_HEADER_MAGIC_V:
+        raise ValueError("liblp: metadata magic is invalid")
+    major: int = _g16(data, 4)
+    minor: int = _g16(data, 6)
+    if major != LP_MAJOR or minor > LP_MINOR_MAX:
+        raise ValueError("liblp: metadata version is unsupported")
+    hsize: int = _g32(data, 8)
+    if hsize < LP_HEADER_V10_SIZE or hsize > len(data):
+        raise ValueError("liblp: metadata header_size is invalid")
+    tsize: int = _g32(data, 44)
+    if tsize > len(data) - hsize:
+        raise ValueError("liblp: metadata tables are truncated")
+    if check:
+        hcopy: list[int] = _with_zero(data[0:hsize], 12, 32)
+        if sha256(hcopy) != data[12:44]:
+            raise ValueError("liblp: header checksum mismatch")
+        if sha256(data[hsize:hsize + tsize]) != data[48:80]:
+            raise ValueError("liblp: tables checksum mismatch")
+    po: int = _g32(data, 80)
+    pn: int = _g32(data, 84)
+    ps: int = _g32(data, 88)
+    eo: int = _g32(data, 92)
+    en: int = _g32(data, 96)
+    es: int = _g32(data, 100)
+    go: int = _g32(data, 104)
+    gn: int = _g32(data, 108)
+    gs: int = _g32(data, 112)
+    bo: int = _g32(data, 116)
+    bn: int = _g32(data, 120)
+    bs: int = _g32(data, 124)
+    _check_table(tsize, po, pn, ps, LP_PARTITION_ENTRY_SIZE, "partition")
+    _check_table(tsize, eo, en, es, LP_EXTENT_ENTRY_SIZE, "extent")
+    _check_table(tsize, go, gn, gs, LP_GROUP_ENTRY_SIZE, "group")
+    _check_table(tsize, bo, bn, bs, LP_BLOCK_DEVICE_ENTRY_SIZE, "block device")
+    flags: int = 0
+    if hsize >= 132:
+        flags = _g32(data, 128)
+    base: int = hsize
+    extents: list[LogicalExtent] = []
+    i: int = 0
+    while i < en:
+        p: int = base + eo + i * es
+        tt: int = _g32(data, p + 8)
+        if tt != LP_TARGET_TYPE_LINEAR and tt != LP_TARGET_TYPE_ZERO:
+            raise ValueError("liblp: extent target type is unsupported")
+        extents.append(LogicalExtent(_g64(data, p), tt, _g64(data, p + 12), _g32(data, p + 20)))
+        i += 1
+    groups: list[LpGroup] = []
+    i = 0
+    while i < gn:
+        p2: int = base + go + i * gs
+        groups.append(LpGroup(_read_name(data, p2), _g32(data, p2 + 36), _g64(data, p2 + 40)))
+        i += 1
+    devices: list[LpBlockDevice] = []
+    i = 0
+    while i < bn:
+        p3: int = base + bo + i * bs
+        devices.append(LpBlockDevice(_g64(data, p3), _g32(data, p3 + 8), _g32(data, p3 + 12),
+                                     _g64(data, p3 + 16), _read_name(data, p3 + 24), _g32(data, p3 + 60)))
+        i += 1
+    partitions: list[LpPartition] = []
+    i = 0
+    while i < pn:
+        p4: int = base + po + i * ps
+        part: LpPartition = LpPartition(_read_name(data, p4), _g32(data, p4 + 36), _g32(data, p4 + 40),
+                                        _g32(data, p4 + 44), _g32(data, p4 + 48))
+        if part.first_extent_index + part.num_extents > len(extents):
+            raise ValueError("liblp: partition extent range is out of bounds: " + part.name)
+        if part.group_index >= len(groups):
+            raise ValueError("liblp: partition group index is out of bounds: " + part.name)
+        partitions.append(part)
+        i += 1
+    m: LpMetadata = LpMetadata(minor, flags, partitions, extents, groups, devices)
+    m.major_version = major
+    m.header_size = hsize
+    return m
+
+
+def lp_build_metadata(m: LpMetadata) -> list[int]:
+    """Serialize header + tables (no padding), checksums included."""
+    hsize: int = m.header_size
+    if hsize == 0:
+        hsize = LP_HEADER_V10_SIZE
+        if m.minor_version >= 2 or m.flags != 0:
+            hsize = LP_HEADER_V12_SIZE
+    if hsize != LP_HEADER_V10_SIZE and hsize != LP_HEADER_V12_SIZE:
+        raise ValueError("liblp: header_size must be 128 or 256")
+    if hsize == LP_HEADER_V10_SIZE and m.flags != 0:
+        raise ValueError("liblp: header flags need a 256-byte header")
+    if m.minor_version < 0 or m.minor_version > LP_MINOR_MAX:
+        raise ValueError("liblp: minor version is unsupported")
+    tables: list[int] = []
+    for p in m.partitions:
+        if p.first_extent_index + p.num_extents > len(m.extents):
+            raise ValueError("liblp: partition extent range is out of bounds: " + p.name)
+        if p.group_index >= len(m.groups):
+            raise ValueError("liblp: partition group index is out of bounds: " + p.name)
+        _put_name(tables, p.name)
+        _p32(tables, p.attributes)
+        _p32(tables, p.first_extent_index)
+        _p32(tables, p.num_extents)
+        _p32(tables, p.group_index)
+    eo: int = len(tables)
+    for e in m.extents:
+        _p64(tables, e.num_sectors)
+        _p32(tables, e.target_type)
+        _p64(tables, e.target_data)
+        _p32(tables, e.target_source)
+    go: int = len(tables)
+    for g in m.groups:
+        _put_name(tables, g.name)
+        _p32(tables, g.flags)
+        _p64(tables, g.maximum_size)
+    bo: int = len(tables)
+    for b in m.block_devices:
+        _p64(tables, b.first_logical_sector)
+        _p32(tables, b.alignment)
+        _p32(tables, b.alignment_offset)
+        _p64(tables, b.size)
+        _put_name(tables, b.partition_name)
+        _p32(tables, b.flags)
+    head: list[int] = []
+    _p32(head, LP_HEADER_MAGIC_V)
+    _p16(head, m.major_version)
+    _p16(head, m.minor_version)
+    _p32(head, hsize)
+    head = head + _zeros(32)
+    _p32(head, len(tables))
+    head = head + sha256(tables)
+    _p32(head, 0)
+    _p32(head, len(m.partitions))
+    _p32(head, LP_PARTITION_ENTRY_SIZE)
+    _p32(head, eo)
+    _p32(head, len(m.extents))
+    _p32(head, LP_EXTENT_ENTRY_SIZE)
+    _p32(head, go)
+    _p32(head, len(m.groups))
+    _p32(head, LP_GROUP_ENTRY_SIZE)
+    _p32(head, bo)
+    _p32(head, len(m.block_devices))
+    _p32(head, LP_BLOCK_DEVICE_ENTRY_SIZE)
+    if hsize == LP_HEADER_V12_SIZE:
+        _p32(head, m.flags)
+        head = head + _zeros(124)
+    digest: list[int] = sha256(head)
+    return head[0:12] + digest + head[44:len(head)] + tables
+
+
+def lp_partition_sectors(m: LpMetadata, p: LpPartition) -> int:
+    """Total 512-byte sectors of the partition (sum of its extents)."""
+    total: int = 0
+    i: int = p.first_extent_index
+    while i < p.first_extent_index + p.num_extents:
+        total += m.extents[i].num_sectors
+        i += 1
+    return total
+
+
+def lp_find_partition(m: LpMetadata, name: str) -> int:
+    """Index of the partition called `name`, or -1."""
+    i: int = 0
+    while i < len(m.partitions):
+        if m.partitions[i].name == name:
+            return i
+        i += 1
+    return -1
+
+
+# ------------------------------------------------- whole super image in memory
+
+def lp_load_geometry(image: list[int]) -> LpGeometry:
+    """Geometry of a raw super image held in memory: primary copy, else backup."""
+    err: str = ""
+    try:
+        return lp_parse_geometry(image[LP_PRIMARY_GEOMETRY_OFFSET:LP_PRIMARY_GEOMETRY_OFFSET + LP_GEOMETRY_SIZE])
+    except ValueError as e:
+        err = "primary: " + str(e)
+    try:
+        return lp_parse_geometry(image[LP_BACKUP_GEOMETRY_OFFSET:LP_BACKUP_GEOMETRY_OFFSET + LP_GEOMETRY_SIZE])
+    except ValueError as e2:
+        raise ValueError("liblp: no valid geometry (" + err + "; backup: " + str(e2) + ")")
+
+
+def lp_load_metadata(image: list[int], slot: int = 0) -> LpMetadata:
+    """Metadata of `slot` from a raw super image in memory (primary copy, else
+    the backup copy)."""
+    g: LpGeometry = lp_load_geometry(image)
+    off: int = lp_metadata_offset(g, slot, False)
+    err: str = ""
+    try:
+        return lp_parse_metadata(image[off:off + g.metadata_max_size], True)
+    except ValueError as e:
+        err = str(e)
+    off2: int = lp_metadata_offset(g, slot, True)
+    try:
+        return lp_parse_metadata(image[off2:off2 + g.metadata_max_size], True)
+    except ValueError as e2:
+        raise ValueError("liblp: no valid metadata in slot (primary: " + err + "; backup: " + str(e2) + ")")

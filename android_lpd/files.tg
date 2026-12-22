@@ -1,0 +1,142 @@
+"""lpunpack and lpmake on files, piece by piece.
+
+Nothing larger than `piece` bytes (default 1 MiB) or one metadata slot is held
+in memory, so multi-gigabyte super images work. Windows build: uses
+`tigrfs_windows`.
+"""
+
+import tigrfs_windows as fs
+from android_lpd.parser import LogicalExtent
+from android_lpd.lp import LpGeometry, LpMetadata, LpPartition
+from android_lpd.lp import lp_parse_geometry, lp_parse_metadata, lp_metadata_offset
+from android_lpd.lp import lp_partition_sectors
+from android_lpd.lp import LP_SECTOR_SIZE, LP_GEOMETRY_SIZE, LP_PRIMARY_GEOMETRY_OFFSET
+from android_lpd.lp import LP_BACKUP_GEOMETRY_OFFSET, LP_TARGET_TYPE_LINEAR
+from android_lpd.unpack import lp_check_extent
+from android_lpd.make import LpMakeSpec, LpPlan, lp_plan, lp_head_pieces, lp_head_offsets
+
+DEFAULT_PIECE: int = 1048576
+
+
+def lp_file_geometry(path: str) -> LpGeometry:
+    """Geometry of the raw super image at `path` (primary copy, else backup)."""
+    err: str = ""
+    try:
+        return lp_parse_geometry(fs.read_range(path, LP_PRIMARY_GEOMETRY_OFFSET, LP_GEOMETRY_SIZE))
+    except ValueError as e:
+        err = str(e)
+    try:
+        return lp_parse_geometry(fs.read_range(path, LP_BACKUP_GEOMETRY_OFFSET, LP_GEOMETRY_SIZE))
+    except ValueError as e2:
+        raise ValueError("liblp: no valid geometry (primary: " + err + "; backup: " + str(e2) + ")")
+
+
+def lp_file_metadata(path: str, slot: int = 0) -> LpMetadata:
+    """Metadata of `slot` of the raw super image at `path`; falls back to the
+    backup copy when the primary is damaged. Reads only the metadata bytes."""
+    g: LpGeometry = lp_file_geometry(path)
+    off: int = lp_metadata_offset(g, slot, False)
+    err: str = ""
+    try:
+        return lp_parse_metadata(fs.read_range(path, off, g.metadata_max_size), True)
+    except ValueError as e:
+        err = str(e)
+    off2: int = lp_metadata_offset(g, slot, True)
+    try:
+        return lp_parse_metadata(fs.read_range(path, off2, g.metadata_max_size), True)
+    except ValueError as e2:
+        raise ValueError("liblp: no valid metadata in slot (primary: " + err + "; backup: " + str(e2) + ")")
+
+
+def lp_file_extract(path: str, m: LpMetadata, p: LpPartition, dst: str, piece: int = DEFAULT_PIECE) -> int:
+    """Write partition `p` of the super image `path` to the file `dst`
+    (replaced). Returns the byte size. Raises ValueError for extents outside
+    the image."""
+    if piece < LP_SECTOR_SIZE:
+        raise ValueError("lpunpack: piece must be at least 512 bytes")
+    piece = piece - piece % LP_SECTOR_SIZE
+    size: int = fs.file_size(path)
+    total: int = lp_partition_sectors(m, p) * LP_SECTOR_SIZE
+    i: int = p.first_extent_index
+    while i < p.first_extent_index + p.num_extents:
+        lp_check_extent(m.extents[i], size, p.name)
+        i += 1
+    fs.write_file(dst, [])
+    fs.truncate(dst, total)
+    out: int = 0
+    i = p.first_extent_index
+    while i < p.first_extent_index + p.num_extents:
+        e: LogicalExtent = m.extents[i]
+        n: int = e.num_sectors * LP_SECTOR_SIZE
+        if e.target_type == LP_TARGET_TYPE_LINEAR:
+            src: int = e.target_data * LP_SECTOR_SIZE
+            done: int = 0
+            while done < n:
+                want: int = n - done
+                if want > piece:
+                    want = piece
+                data: list[int] = fs.read_range(path, src + done, want)
+                if len(data) != want:
+                    raise ValueError("lpunpack: image is truncated inside " + p.name)
+                fs.write_range(dst, out + done, data)
+                done += want
+        out += n
+        i += 1
+    return total
+
+
+def lp_file_unpack(path: str, outdir: str, slot: int = 0, piece: int = DEFAULT_PIECE) -> list[str]:
+    """Extract every non-empty partition of `slot` into `outdir/<name>.img`
+    (outdir is created). Returns the partition names written."""
+    m: LpMetadata = lp_file_metadata(path, slot)
+    fs.create_dir_all(outdir)
+    names: list[str] = []
+    for p in m.partitions:
+        if lp_partition_sectors(m, p) > 0:
+            lp_file_extract(path, m, p, fs.path_join(outdir, p.name + ".img"), piece)
+            names.append(p.name)
+    return names
+
+
+def lp_file_make(spec: LpMakeSpec, out: str, piece: int = DEFAULT_PIECE) -> LpPlan:
+    """Build the raw super image `out` (replaced) from `spec`, copying each
+    partition's `image` file (if any) into place. The output is exactly
+    `device_size` bytes. Nothing is written when the spec or an input file is
+    invalid. Returns the plan."""
+    if piece < 1:
+        raise ValueError("lpmake: piece must be positive")
+    plan: LpPlan = lp_plan(spec)
+    i: int = 0
+    while i < len(spec.partitions):
+        img: str = spec.partitions[i].image
+        if img != "":
+            if not fs.is_file(img):
+                raise ValueError("lpmake: image file not found: " + img)
+            if fs.file_size(img) > spec.partitions[i].size:
+                raise ValueError("lpmake: image of " + spec.partitions[i].name + " is larger than its size")
+        i += 1
+    fs.write_file(out, [])
+    fs.truncate(out, spec.device_size)
+    pieces: list[list[int]] = lp_head_pieces(plan)
+    offsets: list[int] = lp_head_offsets(plan)
+    i = 0
+    while i < len(pieces):
+        fs.write_range(out, offsets[i], pieces[i])
+        i += 1
+    i = 0
+    while i < len(spec.partitions):
+        img2: str = spec.partitions[i].image
+        if img2 != "":
+            n: int = fs.file_size(img2)
+            done: int = 0
+            while done < n:
+                want: int = n - done
+                if want > piece:
+                    want = piece
+                data: list[int] = fs.read_range(img2, done, want)
+                if len(data) != want:
+                    raise ValueError("lpmake: could not read " + img2)
+                fs.write_range(out, plan.starts[i] + done, data)
+                done += want
+        i += 1
+    return plan

@@ -1,0 +1,149 @@
+import tigrfs_windows as fs
+from android_lpd import LpMakeSpec, LpPartitionSpec, LpGroupSpec, LpMetadata, lp_make_image, lp_build_metadata
+from android_lpd import lp_load_metadata, lp_plan, lp_unpack
+from android_lpd.files import lp_file_geometry, lp_file_metadata, lp_file_extract, lp_file_unpack, lp_file_make
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+def pattern(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    k: int = 0
+    while k < n:
+        out.append((k * 31 + seed + (k >> 8)) & 255)
+        k += 1
+    return out
+
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    k: int = 0
+    while k < n:
+        out.append(0)
+        k += 1
+    return out
+
+
+def make_fails(spec: LpMakeSpec, out: str, piece: int) -> bool:
+    try:
+        lp_file_make(spec, out, piece)
+    except ValueError:
+        return True
+    return False
+
+
+def unpack_fails(path: str, dst: str) -> bool:
+    try:
+        lp_file_unpack(path, dst)
+    except ValueError:
+        return True
+    return False
+
+
+t: Test = Test()
+work: str = fs.make_temp_dir("", "lpd-test-")
+sup: str = fs.path_join(work, "super.img")
+f_sys: str = fs.path_join(work, "system.img")
+f_ven: str = fs.path_join(work, "vendor.img")
+outdir: str = fs.path_join(work, "out")
+
+d_sys: list[int] = pattern(1500001, 5)
+d_ven: list[int] = pattern(300000, 9)
+fs.write_file(f_sys, d_sys)
+fs.write_file(f_ven, d_ven)
+
+spec: LpMakeSpec = LpMakeSpec(4 * 1048576)
+spec.groups = [LpGroupSpec("main", 3 * 1048576, 0)]
+spec.partitions = [LpPartitionSpec("system", "main", 1572864, 1, f_sys),
+                   LpPartitionSpec("vendor", "main", 400000, 1, f_ven),
+                   LpPartitionSpec("product", "main", 0, 1, ""),
+                   LpPartitionSpec("odm", "main", 8192, 0, "")]
+
+# The file writer and the memory writer produce the same image, at any piece size.
+expect: list[int] = lp_make_image(spec, [d_sys, d_ven, [], []])
+plan = lp_file_make(spec, sup, 100000)
+t.ok(fs.file_size(sup) == 4 * 1048576, "output has exactly device_size bytes")
+t.ok(fs.read_file(sup) == expect, "file lpmake equals memory lpmake (piece 100000)")
+lp_file_make(spec, sup, 1048576)
+t.ok(fs.read_file(sup) == expect, "file lpmake with the default piece")
+lp_file_make(spec, sup, 4097)
+t.ok(fs.read_file(sup) == expect, "file lpmake with an odd piece")
+t.ok(plan.starts[0] == 1048576, "first partition at the 1 MiB aligned first logical sector")
+t.ok(plan.metadata.block_devices[0].first_logical_sector == 2048, "first_logical_sector is 2048")
+
+# Replacing an existing, larger, dirty file still gives exactly device_size bytes of the same image.
+fs.write_file(sup, pattern(6 * 1048576, 1))
+lp_file_make(spec, sup)
+t.ok(fs.read_file(sup) == expect, "existing output file is replaced cleanly")
+
+# Reading back.
+g = lp_file_geometry(sup)
+t.ok(g.metadata_max_size == 65536 and g.metadata_slot_count == 2 and g.logical_block_size == 4096, "file geometry")
+m: LpMetadata = lp_file_metadata(sup, 0)
+t.ok(lp_build_metadata(m) == plan.blob, "file metadata rebuilds byte for byte")
+t.ok(lp_build_metadata(lp_file_metadata(sup, 1)) == plan.blob, "file metadata slot 1")
+t.ok(m.partitions[0].name == "system" and m.extents[0].num_sectors == 3072, "file metadata fields")
+
+names: list[str] = lp_file_unpack(sup, outdir, 0, 65536)
+t.ok(len(names) == 3 and names[0] == "system" and names[1] == "vendor" and names[2] == "odm", "unpack lists non-empty partitions")
+t.ok(fs.read_file(fs.path_join(outdir, "system.img")) == d_sys + zeros(1572864 - len(d_sys)), "unpacked system")
+t.ok(fs.read_file(fs.path_join(outdir, "vendor.img")) == d_ven + zeros(401408 - len(d_ven)), "unpacked vendor (rounded to 4096)")
+t.ok(fs.read_file(fs.path_join(outdir, "odm.img")) == zeros(8192), "unpacked odm is zero")
+t.ok(not fs.exists(fs.path_join(outdir, "product.img")), "empty partition is not written")
+one: str = fs.path_join(work, "one.img")
+n: int = lp_file_extract(sup, m, m.partitions[1], one, 512)
+t.ok(n == 401408 and fs.read_file(one) == d_ven + zeros(401408 - len(d_ven)), "extract one partition with a tiny piece")
+
+# memory unpack of the same file agrees with the file unpack
+mu = lp_unpack(fs.read_file(sup), 0)
+t.ok(len(mu) == 3 and mu[0].data == fs.read_file(fs.path_join(outdir, "system.img")), "memory and file unpack agree")
+
+# Damaged primary copies fall back to the backups.
+fs.write_range(sup, 4096 + 8, [0xAA])
+t.ok(lp_file_geometry(sup).metadata_max_size == 65536, "file backup geometry")
+fs.write_range(sup, 12288 + 100, [0xAA, 0xBB])
+t.ok(lp_build_metadata(lp_file_metadata(sup, 0)) == plan.blob, "file backup metadata")
+fs.write_range(sup, 12288 + 131072 + 100, [0xAA, 0xBB])
+bad: bool = False
+try:
+    lp_file_metadata(sup, 0)
+except ValueError:
+    bad = True
+t.ok(bad, "both metadata copies damaged raises")
+
+# A truncated super image is refused when extracting.
+lp_file_make(spec, sup)
+fs.truncate(sup, 2000000)
+t.ok(unpack_fails(sup, fs.path_join(work, "out2")), "truncated super image raises on unpack")
+fs.write_file(sup, [1, 2, 3])
+t.ok(unpack_fails(sup, fs.path_join(work, "out3")), "garbage file raises")
+
+# lpmake input errors leave a pre-existing output untouched.
+fs.write_file(sup, [7, 7, 7])
+spec.partitions[0].size = 1000
+t.ok(make_fails(spec, sup, 4096) and fs.read_file(sup) == [7, 7, 7], "image larger than partition size raises, output untouched")
+spec.partitions[0].size = 1572864
+spec.partitions[1].image = fs.path_join(work, "missing.img")
+t.ok(make_fails(spec, sup, 4096) and fs.read_file(sup) == [7, 7, 7], "missing image file raises, output untouched")
+spec.partitions[1].image = f_ven
+spec.device_size = 2 * 1048576
+t.ok(make_fails(spec, sup, 4096), "partitions that do not fit raise")
+
+fs.remove_all(work)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

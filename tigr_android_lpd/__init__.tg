@@ -1,4 +1,13 @@
-"""Compatibility import exposing the public Android LP parser under the repo name."""
+"""Compatibility import exposing the public Android LP API under the repo name."""
 
 from android_lpd import LogicalExtent, LogicalPartition, MetadataReport
 from android_lpd import parse_metadata, LP_HEADER_MAGIC, LP_MAJOR_VERSION
+from android_lpd import Sha256, sha256, sha256_hex, bytes_to_hex
+from android_lpd import LpGeometry, LpPartition, LpGroup, LpBlockDevice, LpMetadata
+from android_lpd import lp_parse_geometry, lp_build_geometry, lp_geometry_block
+from android_lpd import lp_parse_metadata, lp_build_metadata
+from android_lpd import lp_metadata_offset, lp_reserved_size, lp_partition_sectors, lp_find_partition
+from android_lpd import lp_load_geometry, lp_load_metadata
+from android_lpd import LpExtracted, lp_extract_partition, lp_unpack
+from android_lpd import LpPartitionSpec, LpGroupSpec, LpMakeSpec, LpPlan
+from android_lpd import lp_plan, lp_make_image
