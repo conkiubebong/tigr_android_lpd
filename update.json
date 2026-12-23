@@ -18,7 +18,7 @@
     "sha256",
     "rom"
   ],
-  "latest": "v0.2.0",
+  "latest": "v0.3.0",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_android_lpd/releases/download/v0.1.0/tigr_android_lpd-v0.1.0.zip",
@@ -32,6 +32,15 @@
       "date": "2026-12-22",
       "dependencies": {
         "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    },
+    "v0.3.0": {
+      "url": "https://github.com/conkiubebong/tigr_android_lpd/releases/download/v0.3.0/tigr_android_lpd-v0.3.0.zip",
+      "sha256": "d29a8a5697b4a1dde040b65cd90ef3516742b1e28e92086dc02c9302c80ebca1",
+      "date": "2026-12-23",
+      "dependencies": {
+        "tigr_fs": "v0.2.5",
         "tigr_win32": "v0.2.2"
       }
     }
