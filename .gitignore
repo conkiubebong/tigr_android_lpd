@@ -3,3 +3,6 @@ out/
 __pycache__/
 *.exe
 **/__tgcache__/
+planning/
+*.zip
+modules/
