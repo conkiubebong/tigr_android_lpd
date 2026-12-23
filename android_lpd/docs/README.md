@@ -19,3 +19,7 @@ On disk (`from android_lpd.files import ...`, needs `tigr_fs`):
 - `lp_file_geometry`, `lp_file_metadata`, `lp_file_unpack`, `lp_file_extract`, `lp_file_make`
 
 All errors are `ValueError` with an `liblp:` / `lpmake:` / `lpunpack:` prefix.
+
+## Replacing one partition
+
+`lp_file_replace(super, name, image)` writes a new image for one partition of a raw super image, in place when it fits, otherwise in free space, and updates every metadata slot.

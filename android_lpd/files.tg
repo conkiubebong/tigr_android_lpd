@@ -5,10 +5,13 @@ in memory, so multi-gigabyte super images work. Windows build: uses
 `tigrfs_windows`.
 """
 
+import mem
 import tigrfs_windows as fs
+from win32.file import File, open_read, create, FILE_BEGIN
 from android_lpd.parser import LogicalExtent
 from android_lpd.lp import LpGeometry, LpMetadata, LpPartition
-from android_lpd.lp import lp_parse_geometry, lp_parse_metadata, lp_metadata_offset
+from android_lpd.lp import lp_parse_geometry, lp_parse_metadata, lp_metadata_offset, lp_build_metadata
+from android_lpd.lp import LpGroup, LpBlockDevice
 from android_lpd.lp import lp_partition_sectors
 from android_lpd.lp import LP_SECTOR_SIZE, LP_GEOMETRY_SIZE, LP_PRIMARY_GEOMETRY_OFFSET
 from android_lpd.lp import LP_BACKUP_GEOMETRY_OFFSET, LP_TARGET_TYPE_LINEAR
@@ -61,29 +64,39 @@ def lp_file_extract(path: str, m: LpMetadata, p: LpPartition, dst: str, piece: i
     while i < p.first_extent_index + p.num_extents:
         lp_check_extent(m.extents[i], size, p.name)
         i += 1
-    fs.write_file(dst, [])
-    fs.truncate(dst, total)
+    src_file: File = open_read(path)
+    out_file: File = create(dst)
+    if not src_file.valid or not out_file.valid:
+        raise ValueError("lpunpack: cannot open " + path + " or create " + dst)
     out: int = 0
     i = p.first_extent_index
     while i < p.first_extent_index + p.num_extents:
         e: LogicalExtent = m.extents[i]
         n: int = e.num_sectors * LP_SECTOR_SIZE
         if e.target_type == LP_TARGET_TYPE_LINEAR:
-            src: int = e.target_data * LP_SECTOR_SIZE
-            done: int = 0
-            while done < n:
-                want: int = n - done
-                if want > piece:
-                    want = piece
-                data: list[int] = fs.read_range(path, src + done, want)
-                if len(data) != want:
-                    raise ValueError("lpunpack: image is truncated inside " + p.name)
-                fs.write_range(dst, out + done, data)
-                done += want
+            _copy_blocks(src_file, e.target_data * LP_SECTOR_SIZE, out_file, out, n)
         out += n
         i += 1
+    src_file.close()
+    out_file.close()
+    if fs.file_size(dst) != total:
+        fs.truncate(dst, total)
     return total
 
+
+def _copy_blocks(src: File, src_at: int, dst: File, dst_at: int, count: int) -> None:
+    size: int = 4194304
+    block: int = mem.alloc(size)
+    if not src.seek(src_at, FILE_BEGIN) or not dst.seek(dst_at, FILE_BEGIN):
+        raise ValueError("liblp: cannot seek")
+    while count > 0:
+        got: int = src.read_block(block, count if count < size else size)
+        if got <= 0:
+            raise ValueError("liblp: " + src.path + " is shorter than expected")
+        if not dst.write_block(block, got):
+            raise ValueError("liblp: cannot write " + dst.path)
+        count -= got
+    mem.free(block)
 
 def lp_file_unpack(path: str, outdir: str, slot: int = 0, piece: int = DEFAULT_PIECE) -> list[str]:
     """Extract every non-empty partition of `slot` into `outdir/<name>.img`
@@ -140,3 +153,92 @@ def lp_file_make(spec: LpMakeSpec, out: str, piece: int = DEFAULT_PIECE) -> LpPl
                 done += want
         i += 1
     return plan
+
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: list[u16], access: u32, share: u32, sec: int, disp: u32, flags: u32, templ: int) -> int:
+    pass
+
+
+def _open_write(path: str) -> File:
+    """Open an existing file for writing without emptying it."""
+    wide: list[u16] = []
+    for ch in path:
+        c: int = ord(ch)
+        if c > 65535:
+            c -= 65536
+            wide.append(u16(55296 + (c >> 10)))
+            wide.append(u16(56320 + (c & 1023)))
+        else:
+            wide.append(u16(c))
+    wide.append(u16(0))
+    h: int = CreateFileW(wide, u32(1073741824), u32(3), 0, u32(3), u32(128), 0)
+    return File(h, path, 0)
+
+
+def _copy_into(path: str, at: int, image: str) -> None:
+    src: File = open_read(image)
+    dst: File = _open_write(path)
+    if not src.valid or not dst.valid:
+        raise ValueError("lpreplace: cannot open " + image + " or " + path)
+    _copy_blocks(src, 0, dst, at, src.size())
+    src.close()
+    dst.close()
+
+def lp_file_replace(path: str, name: str, image: str, piece: int = DEFAULT_PIECE) -> str:
+    """Put `image` into partition `name` of the raw super image `path`, in place.
+
+    An image that fits keeps the partition and the metadata as they are (the rest of the
+    partition is left unchanged). A bigger one is moved to free space after the last
+    partition: every metadata slot is rewritten with the new extent, inside the limits of
+    the device and of the partition's group. Returns what was done."""
+    m: LpMetadata = lp_file_metadata(path, 0)
+    target: int = -1
+    for i in range(len(m.partitions)):
+        if m.partitions[i].name == name:
+            target = i
+    if target < 0:
+        raise ValueError("lpreplace: no partition " + name)
+    p: LpPartition = m.partitions[target]
+    size: int = fs.file_size(image)
+    have: int = lp_partition_sectors(m, p) * LP_SECTOR_SIZE
+    if size <= have and p.num_extents == 1 and m.extents[p.first_extent_index].target_type == LP_TARGET_TYPE_LINEAR:
+        _copy_into(path, m.extents[p.first_extent_index].target_data * LP_SECTOR_SIZE, image)
+        return name + ": written in place"
+    if p.num_extents != 1:
+        raise ValueError("lpreplace: " + name + " has " + str(p.num_extents) + " extents; only one is supported for growing")
+    dev: LpBlockDevice = m.block_devices[0]
+    sectors: int = (size + 4095) // 4096 * 8
+    group: LpGroup = m.groups[p.group_index]
+    if group.maximum_size > 0:
+        used: int = 0
+        for q in m.partitions:
+            if q.group_index == p.group_index and q.name != name:
+                used += lp_partition_sectors(m, q) * LP_SECTOR_SIZE
+        if used + sectors * LP_SECTOR_SIZE > group.maximum_size:
+            raise ValueError("lpreplace: " + name + " does not fit group " + group.name + " (" + str(used + sectors * LP_SECTOR_SIZE) + " > " + str(group.maximum_size) + ")")
+    align: int = dev.alignment // LP_SECTOR_SIZE
+    if align < 1:
+        align = 1
+    end: int = dev.first_logical_sector
+    for j in range(len(m.extents)):
+        e: LogicalExtent = m.extents[j]
+        if j != p.first_extent_index and e.target_type == LP_TARGET_TYPE_LINEAR and e.target_data + e.num_sectors > end:
+            end = e.target_data + e.num_sectors
+    own: LogicalExtent = m.extents[p.first_extent_index]
+    start: int = (end + align - 1) // align * align
+    if own.target_data >= end:
+        start = own.target_data             # already last: grow where it is
+    if (start + sectors) * LP_SECTOR_SIZE > dev.size:
+        raise ValueError("lpreplace: no room for " + name + " on the super device")
+    own.target_data = start
+    own.num_sectors = sectors
+    g: LpGeometry = lp_file_geometry(path)
+    _copy_into(path, start * LP_SECTOR_SIZE, image)
+    meta: list[int] = lp_build_metadata(m)
+    if len(meta) > g.metadata_max_size:
+        raise ValueError("lpreplace: metadata is too large")
+    for slot in range(g.metadata_slot_count):
+        fs.write_range(path, lp_metadata_offset(g, slot, False), meta)
+        fs.write_range(path, lp_metadata_offset(g, slot, True), meta)
+    return name + ": moved to sector " + str(start) + ", " + str(sectors * LP_SECTOR_SIZE) + " bytes"
